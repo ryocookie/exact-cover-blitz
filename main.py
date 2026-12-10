@@ -1,129 +1,157 @@
+"""Exact Cover Blitz solver.
+
+For each instance we need the lexicographically smallest exact cover
+(sorted row indices compared number by number), or -1.
+
+Key observation: between two covers, look at the smallest row index
+where they differ; the cover that contains that row is the smaller
+one.  So giving row i the weight 2**(63-i), the lexicographically
+smallest cover is exactly the cover with the largest total weight,
+and covers can be compared as plain integers.
+
+Search: first a memoized feasibility oracle over the set of
+still-uncovered columns (a bitmask, C <= 30): branch on the uncovered
+column with the fewest usable rows (a row is usable when all its
+columns are still uncovered) and stop at the first completion found.
+Then build the answer greedily in row order: include row i exactly
+when some exact cover consistent with the rows already chosen
+contains it, which the oracle decides.  That yields the
+lexicographically smallest cover without enumerating covers, and the
+oracle's memo is shared across all the greedy steps.  Duplicate rows
+are dropped from the oracle, keeping the smallest index, since
+duplicates are interchangeable for feasibility.
+"""
+
 import os
 import sys
 
+sys.setrecursionlimit(10000)
 
-def solve_one(masks, r_count, c_count):
-    full = (1 << c_count) - 1
-    if full == 0:
-        return []
-    col_rows = [[] for _ in range(c_count)]
-    for i, m in enumerate(masks):
+
+def solve_instance(rows, ncols):
+    """rows: list of column bitmasks.  Return the best cover weight
+    (bit 63-i set iff row i is in the cover), or -1 if none exists."""
+    # Drop duplicate rows, keeping the smallest index.
+    seen = set()
+    uniq = []
+    for i, m in enumerate(rows):
+        if m not in seen:
+            seen.add(m)
+            uniq.append((m, 1 << (63 - i)))
+
+    # Rows grouped by each column they cover.
+    by_col = [[] for _ in range(ncols)]
+    for m, w in uniq:
         mm = m
         while mm:
             b = mm & -mm
-            col_rows[b.bit_length() - 1].append(i)
+            by_col[b.bit_length() - 1].append((m, w))
             mm ^= b
-    # Any column no row covers makes it impossible.
-    for rows in col_rows:
-        if not rows:
-            return None
 
-    fail = set()
+    memo = {0: True}
+    memo_get = memo.get
 
-    def exists(covered, start):
-        if covered == full:
-            return True
-        key = (covered, start)
-        if key in fail:
-            return False
-        # Pick the uncovered column with the fewest usable rows (MRV).
-        best = None
-        uncovered = full & ~covered
-        u = uncovered
-        while u:
-            b = u & -u
-            c = b.bit_length() - 1
-            u ^= b
-            cand = [r for r in col_rows[c]
-                    if r > start and not masks[r] & covered]
-            if not cand:
-                fail.add(key)
+    def feasible(mask):
+        """True when the columns in `mask` have an exact cover."""
+        hit = memo_get(mask)
+        if hit is not None:
+            return hit
+        # Pick the uncovered column with the fewest usable rows.
+        # Count first (abandoning a column once it cannot win), and
+        # only walk the candidate rows of the chosen column.
+        best_col = -1
+        best_count = 65
+        mm = mask
+        while mm:
+            b = mm & -mm
+            mm ^= b
+            col = b.bit_length() - 1
+            count = 0
+            for m, _w in by_col[col]:
+                if m & mask == m:
+                    count += 1
+                    if count >= best_count:
+                        break
+            if count == 0:
+                memo[mask] = False
                 return False
-            if best is None or len(cand) < len(best):
-                best = cand
-                if len(cand) == 1:
+            if count < best_count:
+                best_count = count
+                best_col = col
+                if count == 1:
                     break
-        # Larger rows first tends to reach a cover sooner.
-        best.sort(key=lambda r: -masks[r].bit_count())
-        for r in best:
-            if exists(covered | masks[r], start):
-                return True
-        fail.add(key)
-        return False
+        ok = False
+        for m, _w in by_col[best_col]:
+            if m & mask == m and feasible(mask & ~m):
+                ok = True
+                break
+        memo[mask] = ok
+        return ok
 
-    # Greedy in row order gives the lexicographically smallest sorted
-    # solution: take row i iff some exact cover extends the rows taken
-    # so far using i and rows after it.
-    covered = 0
-    chosen = []
-    for i in range(r_count):
-        if covered == full:
-            break
-        m = masks[i]
-        if m & covered:
-            continue
-        if exists(covered | m, i):
-            chosen.append(i)
-            covered |= m
-    if covered != full:
-        return None
-    return chosen
+    remaining = (1 << ncols) - 1
+    if not feasible(remaining):
+        return -1
+    # Greedy in row order: include row i iff a cover containing it
+    # (and every row chosen so far) still exists.
+    weight = 0
+    for i, m in enumerate(rows):
+        if m & remaining == m and feasible(remaining & ~m):
+            weight |= 1 << (63 - i)
+            remaining &= ~m
+            if not remaining:
+                break
+    return weight
 
 
-
-def solve_text(text):
-    lines = text.splitlines()
-    # Drop leading blank lines.
-    idx = 0
-    while idx < len(lines) and not lines[idx].strip():
-        idx += 1
-    if idx >= len(lines):
+def solve(data):
+    """data: bytes of the whole input.  Return the output text."""
+    lines = data.split(b"\n")
+    pos = 0
+    # Skip any leading empty lines (the spec says there are none).
+    while pos < len(lines) and not lines[pos].strip():
+        pos += 1
+    if pos >= len(lines):
         return ""
-    t = int(lines[idx].split()[0])
-    idx += 1
+    t = int(lines[pos])
+    pos += 1
     out = []
     for _ in range(t):
-        while idx < len(lines) and not lines[idx].strip():
-            idx += 1
-        if idx >= len(lines):
-            break
-        parts = lines[idx].split()
-        idx += 1
-        r_count = int(parts[0])
-        c_count = int(parts[1])
-        masks = []
-        for _ in range(r_count):
-            if idx < len(lines):
-                row = lines[idx]
-                idx += 1
-            else:
-                row = ""
+        head = lines[pos].split()
+        pos += 1
+        r, c = int(head[0]), int(head[1])
+        rows = []
+        for _ in range(r):
             m = 0
-            for tok in row.split():
+            for tok in lines[pos].split():
                 m |= 1 << int(tok)
-            masks.append(m)
-        sol = solve_one(masks, r_count, c_count)
-        out.append("-1" if sol is None else " ".join(map(str, sol)))
-    return "\n".join(out) + ("\n" if out else "")
+            pos += 1
+            rows.append(m)
+        weight = solve_instance(rows, c)
+        if weight < 0:
+            out.append("-1")
+        else:
+            chosen = [str(i) for i in range(r) if weight >> (63 - i) & 1]
+            out.append(" ".join(chosen))
+    return "\n".join(out) + "\n"
 
 
 def main():
-    try:
-        names = [n for n in os.listdir("/input") if n.endswith(".in")]
-    except OSError:
-        names = []
+    in_dir = "/input"
+    names = []
+    if os.path.isdir(in_dir):
+        names = [n for n in os.listdir(in_dir) if n.endswith(".in")]
     if names:
-        try:
-            os.makedirs("/output", exist_ok=True)
-        except OSError:
-            pass
-        for name in names:
-            with open("/input/" + name, "r") as f:
-                text = f.read()
-            with open("/output/" + name[:-3] + ".out", "w") as f:
-                f.write(solve_text(text))
+        name = sorted(names)[0]
+        with open(os.path.join(in_dir, name), "rb") as f:
+            data = f.read()
+        result = solve(data)
+        os.makedirs("/output", exist_ok=True)
+        out_name = name[:-3] + ".out"
+        with open(os.path.join("/output", out_name), "w") as f:
+            f.write(result)
     else:
-        sys.stdout.write(solve_text(sys.stdin.read()))
+        data = sys.stdin.buffer.read()
+        sys.stdout.write(solve(data))
 
 
 if __name__ == "__main__":
