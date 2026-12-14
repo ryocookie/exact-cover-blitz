@@ -1,157 +1,198 @@
-"""Exact Cover Blitz solver.
-
-For each instance we need the lexicographically smallest exact cover
-(sorted row indices compared number by number), or -1.
-
-Key observation: between two covers, look at the smallest row index
-where they differ; the cover that contains that row is the smaller
-one.  So giving row i the weight 2**(63-i), the lexicographically
-smallest cover is exactly the cover with the largest total weight,
-and covers can be compared as plain integers.
-
-Search: first a memoized feasibility oracle over the set of
-still-uncovered columns (a bitmask, C <= 30): branch on the uncovered
-column with the fewest usable rows (a row is usable when all its
-columns are still uncovered) and stop at the first completion found.
-Then build the answer greedily in row order: include row i exactly
-when some exact cover consistent with the rows already chosen
-contains it, which the oracle decides.  That yields the
-lexicographically smallest cover without enumerating covers, and the
-oracle's memo is shared across all the greedy steps.  Duplicate rows
-are dropped from the oracle, keeping the smallest index, since
-duplicates are interchangeable for feasibility.
-"""
-
 import os
 import sys
 
-sys.setrecursionlimit(10000)
 
+def _solve_instance(R, C, row_cols, colrows):
+    full_uncovered = (1 << C) - 1
+    full_avail = (1 << R) - 1
 
-def solve_instance(rows, ncols):
-    """rows: list of column bitmasks.  Return the best cover weight
-    (bit 63-i set iff row i is in the cover), or -1 if none exists."""
-    # Drop duplicate rows, keeping the smallest index.
-    seen = set()
-    uniq = []
-    for i, m in enumerate(rows):
-        if m not in seen:
-            seen.add(m)
-            uniq.append((m, 1 << (63 - i)))
+    # conflict[r]: rows sharing at least one column with r (including r).
+    # Built lazily per row on first use; 0 means "not built yet"
+    # (a real conflict mask always contains r itself, so it is nonzero).
+    conflict = [0] * R
 
-    # Rows grouped by each column they cover.
-    by_col = [[] for _ in range(ncols)]
-    for m, w in uniq:
-        mm = m
-        while mm:
-            b = mm & -mm
-            by_col[b.bit_length() - 1].append((m, w))
-            mm ^= b
+    def _cf(r, _row_cols=row_cols, _colrows=colrows, _conflict=conflict):
+        cf = _conflict[r]
+        if cf == 0:
+            m = _row_cols[r]
+            cf = 0
+            while m:
+                lsb = m & -m
+                cf |= _colrows[lsb.bit_length() - 1]
+                m ^= lsb
+            _conflict[r] = cf
+        return cf
 
-    memo = {0: True}
-    memo_get = memo.get
+    memo = {}
+    # Scan columns with fewest initial candidates first so dead/unit
+    # columns surface early and the scan can stop at the first unit.
+    # Pairs of (column bit, candidate-row mask) keep the scan loop free
+    # of shifts and list indexing.
+    cols_pairs = [
+        (1 << c, colrows[c])
+        for c in sorted(range(C), key=lambda c: colrows[c].bit_count())
+    ]
 
-    def feasible(mask):
-        """True when the columns in `mask` have an exact cover."""
-        hit = memo_get(mask)
+    def oracle(
+        uncovered,
+        avail,
+        _row_cols=row_cols,
+        _colrows=colrows,
+        _cols=cols_pairs,
+        _memo=memo,
+        _conflict=conflict,
+    ):
+        if uncovered == 0:
+            return 0
+        key = uncovered | (avail << 30)
+        hit = _memo.get(key)
         if hit is not None:
-            return hit
-        # Pick the uncovered column with the fewest usable rows.
-        # Count first (abandoning a column once it cannot win), and
-        # only walk the candidate rows of the chosen column.
-        best_col = -1
-        best_count = 65
-        mm = mask
-        while mm:
-            b = mm & -mm
-            mm ^= b
-            col = b.bit_length() - 1
-            count = 0
-            for m, _w in by_col[col]:
-                if m & mask == m:
-                    count += 1
-                    if count >= best_count:
-                        break
-            if count == 0:
-                memo[mask] = False
-                return False
-            if count < best_count:
-                best_count = count
-                best_col = col
-                if count == 1:
+            return None if hit == -1 else hit
+        forced = 0
+        while True:
+            if uncovered == 0:
+                _memo[key] = forced
+                return forced
+            cur_key = uncovered | (avail << 30)
+            if cur_key != key:
+                hit = _memo.get(cur_key)
+                if hit is not None:
+                    if hit == -1:
+                        _memo[key] = -1
+                        return None
+                    wit = forced | hit
+                    _memo[key] = wit
+                    return wit
+            best_cand = 0
+            best_cnt = 100
+            unit_row = -1
+            for cbit, crow in _cols:
+                if not uncovered & cbit:
+                    continue
+                cand = crow & avail
+                if cand == 0:
+                    _memo[key] = -1
+                    return None
+                cnt = cand.bit_count()
+                if cnt == 1:
+                    unit_row = cand.bit_length() - 1
                     break
-        ok = False
-        for m, _w in by_col[best_col]:
-            if m & mask == m and feasible(mask & ~m):
-                ok = True
-                break
-        memo[mask] = ok
-        return ok
+                if cnt < best_cnt:
+                    best_cnt = cnt
+                    best_cand = cand
+            if unit_row >= 0:
+                forced |= 1 << unit_row
+                uncovered &= ~_row_cols[unit_row]
+                cf = _conflict[unit_row]
+                if cf == 0:
+                    m = _row_cols[unit_row]
+                    cf = 0
+                    while m:
+                        lsb = m & -m
+                        cf |= _colrows[lsb.bit_length() - 1]
+                        m ^= lsb
+                    _conflict[unit_row] = cf
+                avail &= ~cf
+                continue
+            cand = best_cand
+            while cand:
+                lsb = cand & -cand
+                r = lsb.bit_length() - 1
+                cand ^= lsb
+                cf = _conflict[r]
+                if cf == 0:
+                    m = _row_cols[r]
+                    cf = 0
+                    while m:
+                        l2 = m & -m
+                        cf |= _colrows[l2.bit_length() - 1]
+                        m ^= l2
+                    _conflict[r] = cf
+                sub = oracle(uncovered & ~_row_cols[r], avail & ~cf)
+                if sub is not None:
+                    wit = forced | (1 << r) | sub
+                    _memo[key] = wit
+                    return wit
+            _memo[key] = -1
+            return None
 
-    remaining = (1 << ncols) - 1
-    if not feasible(remaining):
-        return -1
-    # Greedy in row order: include row i iff a cover containing it
-    # (and every row chosen so far) still exists.
-    weight = 0
-    for i, m in enumerate(rows):
-        if m & remaining == m and feasible(remaining & ~m):
-            weight |= 1 << (63 - i)
-            remaining &= ~m
-            if not remaining:
-                break
-    return weight
+    wit = oracle(full_uncovered, full_avail)
+    if wit is None:
+        return "-1"
+
+    uncovered = full_uncovered
+    avail = full_avail
+    result = []
+    for r in range(R):
+        if uncovered == 0:
+            break
+        bit = 1 << r
+        if wit & bit:
+            result.append(r)
+            uncovered &= ~row_cols[r]
+            avail &= ~_cf(r)
+            wit &= ~bit
+        elif avail & bit:
+            sub = oracle(uncovered & ~row_cols[r], avail & ~_cf(r))
+            if sub is not None:
+                result.append(r)
+                uncovered &= ~row_cols[r]
+                avail &= ~_cf(r)
+                wit = sub
+            else:
+                avail &= ~bit
+    return " ".join(map(str, result))
 
 
-def solve(data):
-    """data: bytes of the whole input.  Return the output text."""
-    lines = data.split(b"\n")
-    pos = 0
-    # Skip any leading empty lines (the spec says there are none).
-    while pos < len(lines) and not lines[pos].strip():
-        pos += 1
-    if pos >= len(lines):
+def solve(data: bytes) -> str:
+    if not data.strip():
         return ""
-    t = int(lines[pos])
-    pos += 1
+    lines = [ln for ln in data.split(b"\n") if ln.strip()]
+    T = int(lines[0].split()[0])
+    pos = 1
     out = []
-    for _ in range(t):
-        head = lines[pos].split()
+    for _ in range(T):
+        hdr = lines[pos].split()
         pos += 1
-        r, c = int(head[0]), int(head[1])
-        rows = []
-        for _ in range(r):
-            m = 0
-            for tok in lines[pos].split():
-                m |= 1 << int(tok)
+        R = int(hdr[0])
+        C = int(hdr[1])
+        row_cols = [0] * R
+        colrows = [0] * C
+        for i in range(R):
+            toks = lines[pos].split()
             pos += 1
-            rows.append(m)
-        weight = solve_instance(rows, c)
-        if weight < 0:
-            out.append("-1")
-        else:
-            chosen = [str(i) for i in range(r) if weight >> (63 - i) & 1]
-            out.append(" ".join(chosen))
+            mask = 0
+            bit = 1 << i
+            for c in map(int, toks):
+                mask |= 1 << c
+                colrows[c] |= bit
+            row_cols[i] = mask
+        out.append(_solve_instance(R, C, row_cols, colrows))
     return "\n".join(out) + "\n"
 
 
 def main():
-    in_dir = "/input"
-    names = []
-    if os.path.isdir(in_dir):
-        names = [n for n in os.listdir(in_dir) if n.endswith(".in")]
-    if names:
-        name = sorted(names)[0]
-        with open(os.path.join(in_dir, name), "rb") as f:
-            data = f.read()
-        result = solve(data)
-        os.makedirs("/output", exist_ok=True)
-        out_name = name[:-3] + ".out"
-        with open(os.path.join("/output", out_name), "w") as f:
-            f.write(result)
-    else:
-        data = sys.stdin.buffer.read()
-        sys.stdout.write(solve(data))
+    if os.path.isdir("/input"):
+        names = [n for n in os.listdir("/input") if n.endswith(".in")]
+        if names:
+            name = sorted(names)[0]
+            with open(os.path.join("/input", name), "rb") as f:
+                data = f.read()
+            payload = solve(data).encode()
+            os.makedirs("/output", exist_ok=True)
+            fd = os.open(
+                os.path.join("/output", name[:-3] + ".out"),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                0o644,
+            )
+            view = memoryview(payload)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            os.close(fd)
+            os._exit(0)
+    data = sys.stdin.buffer.read()
+    sys.stdout.buffer.write(solve(data).encode())
 
 
 if __name__ == "__main__":
