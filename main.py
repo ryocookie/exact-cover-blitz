@@ -1,6 +1,8 @@
 import os
 import sys
 
+BIT = {str(i).encode(): 1 << i for i in range(30)}
+
 
 def _solve_instance(R, C, row_cols, colrows):
     full_uncovered = (1 << C) - 1
@@ -49,11 +51,12 @@ def _solve_instance(R, C, row_cols, colrows):
         if hit is not None:
             return None if hit == -1 else hit
         forced = 0
+        bc = int.bit_count
         while True:
             if uncovered == 0:
                 _memo[key] = forced
                 return forced
-            cur_key = uncovered | (avail << 30)
+            cur_key = uncovered | (avail << 30) if forced else key
             if cur_key != key:
                 hit = _memo.get(cur_key)
                 if hit is not None:
@@ -73,7 +76,7 @@ def _solve_instance(R, C, row_cols, colrows):
                 if cand == 0:
                     _memo[key] = -1
                     return None
-                cnt = cand.bit_count()
+                cnt = bc(cand)
                 if cnt == 1:
                     unit_row = cand.bit_length() - 1
                     break
@@ -163,9 +166,10 @@ def solve(data: bytes) -> str:
             pos += 1
             mask = 0
             bit = 1 << i
-            for c in map(int, toks):
-                mask |= 1 << c
-                colrows[c] |= bit
+            for t in toks:
+                b = BIT[t]
+                mask |= b
+                colrows[b.bit_length() - 1] |= bit
             row_cols[i] = mask
         out.append(_solve_instance(R, C, row_cols, colrows))
     return "\n".join(out) + "\n"
